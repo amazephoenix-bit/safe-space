@@ -53,7 +53,20 @@ type MemberRow = {
   warningCount: number;
 };
 type BannedWord = { id: string; word: string };
+type Appeal = {
+  id: string;
+  message_id: string;
+  appellant_id: string;
+  reason: string;
+  status: 'pending' | 'approved' | 'rejected';
+  decision_note?: string | null;
+  reviewed_at?: string | null;
+  created_at: string;
+  messages?: { id: string; content: string; created_at: string; channel_id: string };
+  appellant?: ProfileSummary;
+};
 type ReportFilter = 'pending' | 'overdue' | 'completed' | 'all';
+type AuditFilter = 'all' | 'moderation' | 'admin' | 'appeals';
 
 const initialMessages: Message[] = [];
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -107,8 +120,12 @@ export default function App() {
   const [audits, setAudits] = useState<any[]>([]);
   const [members, setMembers] = useState<MemberRow[]>([]);
   const [bannedWords, setBannedWords] = useState<BannedWord[]>([]);
-  const [tab, setTab] = useState<'chat' | 'moderation' | 'audit' | 'members'>('chat');
+  const [appeals, setAppeals] = useState<Appeal[]>([]);
+  const [myRemovedMessages, setMyRemovedMessages] = useState<any[]>([]);
+  const [tab, setTab] = useState<'chat' | 'moderation' | 'audit' | 'members' | 'appeals'>('chat');
   const [reportFilter, setReportFilter] = useState<ReportFilter>('pending');
+  const [auditFilter, setAuditFilter] = useState<AuditFilter>('all');
+  const [appealTargetId, setAppealTargetId] = useState<string>('');
   const [nowTick, setNowTick] = useState(() => Date.now());
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
@@ -166,6 +183,8 @@ export default function App() {
       setAudits([]);
       setMembers([]);
       setBannedWords([]);
+      setAppeals([]);
+      setMyRemovedMessages([]);
       setSearchQuery('');
       setTab('chat');
       setLoading(false);
@@ -361,6 +380,30 @@ export default function App() {
       supabase.removeChannel(sub);
     };
   }, [workspace?.id, channel?.id, isAdmin]);
+
+  useEffect(() => {
+    if (!workspace || !session) return;
+    const loadUserAppeals = async () => {
+      const [{ data: removed }, { data: myOrAllAppeals }] = await Promise.all([
+        supabase
+          .from('messages')
+          .select('id,content,created_at,channel_id,removed_at')
+          .eq('author_id', session.user.id)
+          .not('removed_at', 'is', null)
+          .order('removed_at', { ascending: false }),
+        supabase
+          .from('appeals')
+          .select(
+            '*,messages(id,content,created_at,channel_id),appellant:profiles!appeals_appellant_id_fkey(display_name,email)'
+          )
+          .eq('workspace_id', workspace.id)
+          .order('created_at', { ascending: false }),
+      ]);
+      setMyRemovedMessages(removed || []);
+      setAppeals((myOrAllAppeals || []) as any);
+    };
+    loadUserAppeals();
+  }, [workspace?.id, session?.user?.id, tab]);
 
   useEffect(() => {
     if (!workspace || !isAdmin) return;
@@ -711,6 +754,53 @@ export default function App() {
     }
   };
 
+  const submitAppeal = async () => {
+    if (!appealTargetId || modalValue.trim().length < 3) return;
+    const { error } = await supabase.rpc('submit_appeal', {
+      p_message_id: appealTargetId,
+      p_reason: modalValue.trim(),
+    });
+    if (error) {
+      setError(
+        error.message.includes('Could not find the function')
+          ? 'Run supabase/migrations/004_admin_audit_and_appeals.sql in Supabase SQL Editor to enable appeals.'
+          : error.message
+      );
+      return;
+    }
+    notify('Appeal submitted for review');
+    setModal('');
+    setModalValue('');
+    setAppealTargetId('');
+    setTab('appeals');
+  };
+
+  const reviewAppeal = async (appealId: string, decision: 'approved' | 'rejected') => {
+    const note = window.prompt(
+      decision === 'approved'
+        ? 'Optional note for restoring this message:'
+        : 'Reason for rejecting this appeal (optional):'
+    );
+    if (note === null) return;
+    const { error } = await supabase.rpc('review_appeal', {
+      p_appeal_id: appealId,
+      p_decision: decision,
+      p_note: note,
+    });
+    if (error) {
+      setError(error.message);
+      return;
+    }
+    setAppeals((as) =>
+      as.map((a) =>
+        a.id === appealId
+          ? { ...a, status: decision, decision_note: note || null, reviewed_at: new Date().toISOString() }
+          : a
+      )
+    );
+    notify(decision === 'approved' ? 'Appeal approved — message restored' : 'Appeal rejected');
+  };
+
   const pendingReports = useMemo(() => reports.filter((r) => r.status === 'pending'), [reports]);
   const overdueReports = useMemo(
     () => pendingReports.filter((r) => isReportOverdue(r, nowTick)),
@@ -728,6 +818,20 @@ export default function App() {
     if (reportFilter === 'completed') return completedReports;
     return reports;
   }, [reports, pendingReports, overdueReports, completedReports, reportFilter]);
+
+  const pendingAppeals = useMemo(() => appeals.filter((a) => a.status === 'pending'), [appeals]);
+
+  const filteredAudits = useMemo(() => {
+    if (auditFilter === 'all') return audits;
+    if (auditFilter === 'moderation')
+      return audits.filter((a: any) => ['approve', 'warn', 'remove'].includes(a.action));
+    if (auditFilter === 'appeals')
+      return audits.filter((a: any) => String(a.action).startsWith('appeal_'));
+    return audits.filter(
+      (a: any) =>
+        !['approve', 'warn', 'remove'].includes(a.action) && !String(a.action).startsWith('appeal_')
+    );
+  }, [audits, auditFilter]);
 
   const visibleMessages = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -864,7 +968,9 @@ export default function App() {
         ? 'ModDesk'
         : tab === 'members'
           ? 'Members'
-          : 'Audit log';
+          : tab === 'appeals'
+            ? 'Appeals'
+            : 'Audit log';
 
   const hasGuests = members.some((m) => m.role === 'guest');
 
@@ -909,6 +1015,13 @@ export default function App() {
           >
             <Hash size={16} />
             Channels
+          </button>
+          <button
+            className={'nav-item ' + (tab === 'appeals' ? 'active' : '')}
+            onClick={() => setTab('appeals')}
+          >
+            <Flag size={16} />
+            My Appeals
           </button>
           {isAdmin && (
             <button
@@ -1154,14 +1267,18 @@ export default function App() {
                     ? 'Moderation queue'
                     : tab === 'members'
                       ? 'Members & Guest Access'
-                      : 'Audit log'}
+                      : tab === 'appeals'
+                        ? 'Content Removal Appeals'
+                        : 'Audit log'}
                 </h1>
                 <p>
                   {tab === 'moderation'
                     ? 'Every submitted report must be acted upon within 24 hours.'
                     : tab === 'members'
                       ? 'Manage workspace roles, guest permissions, and channel access.'
-                      : 'An immutable, SLA-tracked record of moderator actions.'}
+                      : tab === 'appeals'
+                        ? 'Review removed messages and submit or track restoration appeals.'
+                        : 'An immutable, SLA-tracked record of moderation and admin actions.'}
                 </p>
               </div>
               {tab === 'moderation' && (
@@ -1180,7 +1297,93 @@ export default function App() {
               )}
             </div>
 
-            {tab === 'members' ? (
+            {tab === 'appeals' ? (
+              <section className="appeals-panel">
+                <div className="queue-head">
+                  <b>Your removed messages</b>
+                  <span>{myRemovedMessages.length} removed</span>
+                </div>
+                <div className="report-list">
+                  {myRemovedMessages.map((m) => {
+                    const existing = appeals.find((a) => a.message_id === m.id);
+                    return (
+                      <div className="report-card" key={m.id}>
+                        <div className="report-top">
+                          <span className="status pending">Removed</span>
+                          <time>{new Date(m.removed_at).toLocaleString()}</time>
+                        </div>
+                        <blockquote>{m.content}</blockquote>
+                        {existing ? (
+                          <div className="report-meta">
+                            <span>
+                              Appeal status: <b>{existing.status}</b>
+                            </span>
+                            <span>Your reason: {existing.reason}</span>
+                            {existing.decision_note && <span>Note: {existing.decision_note}</span>}
+                          </div>
+                        ) : (
+                          <div className="report-actions">
+                            <button
+                              className="primary"
+                              onClick={() => {
+                                setAppealTargetId(m.id);
+                                setModal('appeal');
+                                setModalValue('');
+                              }}
+                            >
+                              <Flag size={13} /> Appeal removal
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                  {!myRemovedMessages.length && (
+                    <div className="queue-empty">
+                      <div className="empty-icon">
+                        <Check size={22} />
+                      </div>
+                      <h3>No removed messages</h3>
+                      <p>If a moderator removes one of your messages, you can appeal it here.</p>
+                    </div>
+                  )}
+                </div>
+
+                {appeals.filter((a) => a.appellant_id === session.user.id).length > 0 && (
+                  <>
+                    <div className="queue-head" style={{ marginTop: 24 }}>
+                      <b>Appeal history</b>
+                      <span>{appeals.filter((a) => a.appellant_id === session.user.id).length} submitted</span>
+                    </div>
+                    <div className="report-list">
+                      {appeals
+                        .filter((a) => a.appellant_id === session.user.id)
+                        .map((a) => (
+                          <div className="report-card" key={a.id}>
+                            <div className="report-top">
+                              <span
+                                className={
+                                  'status ' + (a.status === 'approved' ? 'resolved' : 'pending')
+                                }
+                              >
+                                {a.status}
+                              </span>
+                              <time>{new Date(a.created_at).toLocaleString()}</time>
+                            </div>
+                            <div className="report-reason">Reason: {a.reason}</div>
+                            {a.messages?.content && <blockquote>{a.messages.content}</blockquote>}
+                            {a.decision_note && (
+                              <div className="report-meta">
+                                <span>Moderator note: {a.decision_note}</span>
+                              </div>
+                            )}
+                          </div>
+                        ))}
+                    </div>
+                  </>
+                )}
+              </section>
+            ) : tab === 'members' ? (
               <section className="members-panel">
                 <div className="queue-head">
                   <b>Workspace members & guests</b>
@@ -1429,47 +1632,124 @@ export default function App() {
                     Manage words
                   </button>
                 </div>
+
+                <div className="queue-head" style={{ marginTop: 28 }}>
+                  <b>Content removal appeals</b>
+                  <span>{pendingAppeals.length} pending review</span>
+                </div>
+                <div className="report-list">
+                  {appeals.map((a) => (
+                    <div className="report-card" key={a.id}>
+                      <div className="report-top">
+                        <span
+                          className={'status ' + (a.status === 'pending' ? 'pending' : 'resolved')}
+                        >
+                          {a.status === 'pending'
+                            ? 'Pending appeal'
+                            : a.status === 'approved'
+                              ? 'Approved & Restored'
+                              : 'Rejected'}
+                        </span>
+                        <time>{new Date(a.created_at).toLocaleString()}</time>
+                      </div>
+                      <div className="report-reason">Appeal: {a.reason}</div>
+                      <blockquote>{a.messages?.content || '[Message unavailable]'}</blockquote>
+                      <div className="report-meta">
+                        <span>
+                          By{' '}
+                          <b>{a.appellant?.display_name || a.appellant?.email || 'Member'}</b>
+                        </span>
+                        {a.decision_note && <span>Decision note: {a.decision_note}</span>}
+                      </div>
+                      {a.status === 'pending' && (
+                        <div className="report-actions">
+                          <button
+                            className="approve"
+                            onClick={() => reviewAppeal(a.id, 'approved')}
+                          >
+                            <Check size={14} /> Approve & Restore
+                          </button>
+                          <button
+                            className="remove"
+                            onClick={() => reviewAppeal(a.id, 'rejected')}
+                          >
+                            <X size={14} /> Reject appeal
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                  {!appeals.length && (
+                    <div className="queue-empty">
+                      <h3>No appeals submitted</h3>
+                      <p>User appeals for removed messages will appear here.</p>
+                    </div>
+                  )}
+                </div>
               </>
             ) : (
-              <div className="audit-table">
-                <div className="audit-row audit-header audit-row-6">
-                  <span>MODERATOR</span>
-                  <span>ACTION</span>
-                  <span>AFFECTED USER</span>
-                  <span>REASON</span>
-                  <span>24H SLA</span>
-                  <span>TIME</span>
+              <>
+                <div className="queue-head" style={{ marginTop: 22 }}>
+                  <div className="filter-pills">
+                    {(
+                      [
+                        ['all', `All (${audits.length})`],
+                        ['moderation', 'Moderation'],
+                        ['admin', 'Admin actions'],
+                        ['appeals', 'Appeals'],
+                      ] as const
+                    ).map(([key, label]) => (
+                      <button
+                        key={key}
+                        className={'filter-pill ' + (auditFilter === key ? 'active' : '')}
+                        onClick={() => setAuditFilter(key)}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                  <span>Append-only audit trail</span>
                 </div>
-                {audits.map((r: any) => (
-                  <div className="audit-row audit-row-6" key={r.id}>
-                    <span>{r.moderator?.display_name || r.moderator?.email || 'Moderator'}</span>
-                    <span>
-                      <span className="audit-action">
-                        <Check size={13} />
-                        {r.action}
+                <div className="audit-table">
+                  <div className="audit-row audit-header audit-row-6">
+                    <span>ACTOR</span>
+                    <span>ACTION</span>
+                    <span>AFFECTED USER</span>
+                    <span>DETAILS</span>
+                    <span>24H SLA</span>
+                    <span>TIME</span>
+                  </div>
+                  {filteredAudits.map((r: any) => (
+                    <div className="audit-row audit-row-6" key={r.id}>
+                      <span>{r.moderator?.display_name || r.moderator?.email || 'Admin'}</span>
+                      <span>
+                        <span className="audit-action">
+                          <Check size={13} />
+                          {r.action}
+                        </span>
                       </span>
-                    </span>
-                    <span>{r.affected?.display_name || r.affected?.email || 'Member'}</span>
-                    <span>{r.reason}</span>
-                    <span>
-                      {r.sla_status === 'within_24h' ? (
-                        <span className="sla-badge sla-met">Within 24h</span>
-                      ) : r.sla_status === 'overdue' ? (
-                        <span className="sla-badge sla-breached">Overdue</span>
-                      ) : (
-                        '—'
-                      )}
-                    </span>
-                    <span>{new Date(r.created_at).toLocaleString()}</span>
-                  </div>
-                ))}
-                {!audits.length && (
-                  <div className="queue-empty">
-                    <h3>No audit activity yet</h3>
-                    <p>Moderation actions will be recorded here automatically.</p>
-                  </div>
-                )}
-              </div>
+                      <span>{r.affected?.display_name || r.affected?.email || '—'}</span>
+                      <span>{r.reason}</span>
+                      <span>
+                        {r.sla_status === 'within_24h' ? (
+                          <span className="sla-badge sla-met">Within 24h</span>
+                        ) : r.sla_status === 'overdue' ? (
+                          <span className="sla-badge sla-breached">Overdue</span>
+                        ) : (
+                          '—'
+                        )}
+                      </span>
+                      <span>{new Date(r.created_at).toLocaleString()}</span>
+                    </div>
+                  ))}
+                  {!filteredAudits.length && (
+                    <div className="queue-empty">
+                      <h3>No audit activity in this view</h3>
+                      <p>Moderation and administrative actions will appear here automatically.</p>
+                    </div>
+                  )}
+                </div>
+              </>
             )}
           </div>
         )}
@@ -1519,7 +1799,9 @@ export default function App() {
                     ? 'Invite a teammate or guest'
                     : modal === 'access'
                       ? `Manage #${channel?.name || 'channel'} access`
-                      : 'Manage safety words'}
+                      : modal === 'appeal'
+                        ? 'Appeal content removal'
+                        : 'Manage safety words'}
             </h2>
             <p>
               {modal === 'workspace'
@@ -1530,7 +1812,9 @@ export default function App() {
                     ? 'Create a single-use invite link with Member or restricted Guest access.'
                     : modal === 'access'
                       ? 'Grant or revoke access for guests and private channel members.'
-                      : 'Add words to your case-insensitive detection list, one per line.'}
+                      : modal === 'appeal'
+                        ? 'Explain why you believe this message was removed in error.'
+                        : 'Add words to your case-insensitive detection list, one per line.'}
             </p>
 
             {modal === 'access' ? (
@@ -1597,16 +1881,21 @@ export default function App() {
                     if (modal === 'workspace') createWorkspace();
                     else if (modal === 'channel') createChannelWithAccess();
                     else if (modal === 'invite') invite();
+                    else if (modal === 'appeal') submitAppeal();
                     else saveWords();
                   }}
                 >
-                  {modal === 'words' ? (
+                  {modal === 'words' || modal === 'appeal' ? (
                     <textarea
                       className="word-input"
                       autoFocus
                       value={modalValue}
                       onChange={(e) => setModalValue(e.target.value)}
-                      placeholder={'word one\nword two'}
+                      placeholder={
+                        modal === 'appeal'
+                          ? 'Provide context or explain why this message should be restored...'
+                          : 'word one\nword two'
+                      }
                       rows={5}
                     />
                   ) : (
@@ -1752,7 +2041,9 @@ export default function App() {
                         ? 'Add / Create invite'
                         : modal === 'words'
                           ? 'Save list'
-                          : 'Create'}
+                          : modal === 'appeal'
+                            ? 'Submit appeal'
+                            : 'Create'}
                     </button>
                   </div>
                 </form>
