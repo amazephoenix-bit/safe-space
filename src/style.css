@@ -12,4 +12,43 @@
 .word-chip{display:inline-flex;align-items:center;gap:6px;background:#1f2332;border:1px solid #32374a;border-radius:14px;padding:4px 9px;font-size:11px;color:#cfd3e0}
 .word-chip button{border:0;background:none;color:#8b90a0;padding:0;display:grid;place-items:center}
 .word-chip button:hover{color:#ffb1ba}
+.guest-pill{font-size:10px;padding:3px 8px;border-radius:12px;background:#26233c;color:#bfb8ff;border:1px solid #3c3761}
+.readonly-banner{margin:12px 36px 25px;padding:12px 14px;border:1px solid #2b2f3d;background:#11141d;border-radius:9px;color:#8e94a5;font-size:12px;display:flex;align-items:center;gap:8px}
+.member-name-row{display:flex;align-items:center;gap:8px}
+.role-badge{font-size:9px;text-transform:uppercase;letter-spacing:.6px;padding:2px 7px;border-radius:10px;font-weight:700}
+.role-badge.admin{background:#292549;color:#bfb9ff}
+.role-badge.member{background:#1d2b36;color:#9cc4e4}
+.role-badge.guest{background:#342b1d;color:#e7ba77}
+.member-controls{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.member-controls select{background:#171a24;border:1px solid #323644;border-radius:6px;color:#e6e7ee;padding:5px 8px;font-size:11px}
+.perm-toggle{display:flex;align-items:center;gap:5px;font-size:11px;color:#b2b6c4;cursor:pointer}
+.metrics-4{grid-template-columns:repeat(4,1fr)}
+.metric-alert{border-color:#61333b !important;background:#1c1317 !important}
+.metric-alert b{color:#ff9ba8}
+.queue-badges{display:flex;align-items:center;gap:8px}
+.overdue-pill{border-color:#61333b;background:#28171c;color:#ffb0ba}
+.filter-pills{display:flex;gap:6px;flex-wrap:wrap}
+.filter-pill{border:1px solid #292d3a;background:#141720;color:#8f95a6;border-radius:16px;padding:5px 11px;font-size:11px;font-weight:600}
+.filter-pill.active{background:#282541;border-color:#574fd6;color:#d0ccff}
+.sla-badge{font-size:10px;border-radius:12px;padding:3px 8px;display:inline-flex;align-items:center;gap:4px;font-weight:600}
+.sla-ok{background:#2b271c;color:#e4c07a}
+.sla-met{background:#1c3029;color:#94d3b4}
+.sla-breached{background:#381e24;color:#ff9ca8}
+.report-overdue{border-color:#5b2f37}
+.audit-row-6{grid-template-columns:1fr .8fr 1fr 1.2fr .9fr 1.1fr}
+.modal-extra{margin-top:14px;display:flex;flex-direction:column;gap:12px}
+.role-picker{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.role-opt{border:1px solid #2e3240;background:#10131b;border-radius:8px;padding:10px;text-align:left;display:flex;flex-direction:column;gap:3px}
+.role-opt.active{border-color:#6961e8;background:#1c1a33}
+.role-opt b{font-size:12px;color:#e9eaf1}
+.role-opt small{font-size:10px;color:#858a99}
+.check-group{border:1px solid #282c38;background:#10131b;border-radius:8px;padding:10px;max-height:150px;overflow:auto;display:flex;flex-direction:column;gap:7px}
+.check-label{font-size:10px;color:#8a90a2;font-weight:600;text-transform:uppercase;letter-spacing:.6px}
+.check-item{display:flex;align-items:center;gap:8px;font-size:12px;color:#d6d9e4;cursor:pointer}
+.check-item input,.perm-toggle input{width:auto;accent-color:#6961e8}
+.access-list{display:flex;flex-direction:column;gap:8px;max-height:280px;overflow:auto}
+.access-row{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:9px 10px;border:1px solid #272b37;border-radius:8px;background:#10131b}
+.access-row b{display:block;font-size:12px;color:#e6e7ee}
+.access-row small{font-size:10px;color:#858a99}
+.muted-tag{font-size:10px;color:#747989}
 @media(max-width:760px){.sidebar{width:64px;flex-basis:64px;padding:15px 7px}.side-brand{padding:0 9px 20px}.side-brand>span,.workspace-select .ws-name,.workspace-select>svg,.section-title,.user-meta,.user-chip button,.side-bottom .muted,.empty-side{display:none}.workspace-select{padding:7px;justify-content:center}.side-section{padding-top:18px}.nav-item{justify-content:center;padding:10px 0}.nav-item span{display:none}.user-chip{justify-content:center;padding:10px 0}.admin-tabs{left:72px;bottom:9px}.topbar{padding:0 14px}.search{width:140px}.channel-head{padding:22px 17px 16px}.channel-head p{max-width:260px}.feed{padding:15px 17px}.composer{padding:8px 14px 17px}.main-footer{padding:9px 14px}.console{padding:24px 15px 80px}.metrics{gap:6px}.metrics>div{padding:10px;display:flex;flex-direction:column;align-items:flex-start;gap:5px}.metrics b{font-size:19px;order:-1}.metrics small{font-size:9px}.audit-row{grid-template-columns:1fr 1fr;gap:8px}.audit-header{display:none}.report-actions{flex-wrap:wrap}.report-actions button{padding:7px}.secure-pill{display:none}}

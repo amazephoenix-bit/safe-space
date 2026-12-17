@@ -16,6 +16,7 @@ import {
   LockKeyhole,
   CircleHelp,
   LoaderCircle,
+  Clock,
 } from 'lucide-react';
 import { configured, supabase } from './lib';
 
@@ -36,18 +37,27 @@ type Report = {
   source: string;
   status: string;
   created_at: string;
+  due_at?: string | null;
+  resolved_at?: string | null;
+  resolved_by?: string | null;
+  resolved_within_sla?: boolean | null;
   messages?: Message;
   reporter?: ProfileSummary;
 };
 type MemberRow = {
   user_id: string;
-  role: 'admin' | 'member';
+  role: 'admin' | 'member' | 'guest';
+  can_send_messages: boolean;
+  can_report_messages: boolean;
   profiles?: ProfileSummary;
   warningCount: number;
 };
 type BannedWord = { id: string; word: string };
+type ReportFilter = 'pending' | 'overdue' | 'completed' | 'all';
 
 const initialMessages: Message[] = [];
+const DAY_MS = 24 * 60 * 60 * 1000;
+
 const initials = (name: string) =>
   name
     .split(' ')
@@ -55,21 +65,51 @@ const initials = (name: string) =>
     .join('')
     .slice(0, 2)
     .toUpperCase();
+
 const time = (s: string) => new Date(s).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+
+const getDueAtMs = (r: Report) =>
+  r.due_at ? new Date(r.due_at).getTime() : new Date(r.created_at).getTime() + DAY_MS;
+
+const formatDuration = (ms: number) => {
+  const abs = Math.abs(ms);
+  const totalMinutes = Math.floor(abs / 60000);
+  const hours = Math.floor(totalMinutes / 60);
+  const minutes = totalMinutes % 60;
+  if (hours === 0) return `${Math.max(1, minutes)}m`;
+  return `${hours}h ${minutes}m`;
+};
+
+const isReportOverdue = (r: Report, nowMs: number) =>
+  r.status === 'pending' && nowMs > getDueAtMs(r);
+
+const wasResolvedWithinSla = (r: Report) => {
+  if (typeof r.resolved_within_sla === 'boolean') return r.resolved_within_sla;
+  if (!r.resolved_at) return true;
+  return new Date(r.resolved_at).getTime() <= getDueAtMs(r);
+};
 
 export default function App() {
   const [session, setSession] = useState<any>(null);
   const [profile, setProfile] = useState<any>(null);
+  const [myPermissions, setMyPermissions] = useState<{
+    role: 'admin' | 'member' | 'guest';
+    canSend: boolean;
+    canReport: boolean;
+  }>({ role: 'member', canSend: true, canReport: true });
   const [workspaces, setWorkspaces] = useState<Workspace[]>([]);
   const [workspace, setWorkspace] = useState<Workspace | null>(null);
   const [channels, setChannels] = useState<Channel[]>([]);
   const [channel, setChannel] = useState<Channel | null>(null);
+  const [channelMemberIds, setChannelMemberIds] = useState<string[]>([]);
   const [messages, setMessages] = useState<Message[]>(initialMessages);
   const [reports, setReports] = useState<Report[]>([]);
   const [audits, setAudits] = useState<any[]>([]);
   const [members, setMembers] = useState<MemberRow[]>([]);
   const [bannedWords, setBannedWords] = useState<BannedWord[]>([]);
   const [tab, setTab] = useState<'chat' | 'moderation' | 'audit' | 'members'>('chat');
+  const [reportFilter, setReportFilter] = useState<ReportFilter>('pending');
+  const [nowTick, setNowTick] = useState(() => Date.now());
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -80,13 +120,24 @@ export default function App() {
   const [searchQuery, setSearchQuery] = useState('');
   const [modal, setModal] = useState('');
   const [modalValue, setModalValue] = useState('');
+  const [inviteRole, setInviteRole] = useState<'member' | 'guest'>('member');
+  const [selectedChannelIds, setSelectedChannelIds] = useState<string[]>([]);
+  const [newChannelPrivate, setNewChannelPrivate] = useState(false);
+  const [selectedUserIds, setSelectedUserIds] = useState<string[]>([]);
   const [toast, setToast] = useState('');
 
-  const isAdmin = profile?.role === 'admin';
+  const isAdmin = myPermissions.role === 'admin';
+  const isGuest = myPermissions.role === 'guest';
+
   const notify = (s: string) => {
     setToast(s);
     window.setTimeout(() => setToast(''), 3000);
   };
+
+  useEffect(() => {
+    const id = window.setInterval(() => setNowTick(Date.now()), 60000);
+    return () => window.clearInterval(id);
+  }, []);
 
   useEffect(() => {
     if (!configured) {
@@ -103,10 +154,12 @@ export default function App() {
   useEffect(() => {
     if (!session) {
       setProfile(null);
+      setMyPermissions({ role: 'member', canSend: true, canReport: true });
       setWorkspaces([]);
       setWorkspace(null);
       setChannels([]);
       setChannel(null);
+      setChannelMemberIds([]);
       setMessages([]);
       setReports([]);
       setAudits([]);
@@ -157,7 +210,7 @@ export default function App() {
       if (ws.length) {
         setWorkspace(ws[0]);
         const wm = (memberRows || []).find((m: any) => m.workspace_id === ws[0].id);
-        setProfile((p: any) => ({ ...p, role: wm?.role || 'member' }));
+        setMyPermissions((prev) => ({ ...prev, role: (wm?.role as any) || 'member' }));
       } else {
         setWorkspace(null);
       }
@@ -169,13 +222,29 @@ export default function App() {
   }, [session]);
 
   const loadAdminExtras = async (workspaceId: string) => {
-    const [{ data: wm }, { data: warns }, { data: words }] = await Promise.all([
-      supabase.from('workspace_members').select('user_id,role').eq('workspace_id', workspaceId),
+    const [{ data: wm, error: wmErr }, { data: warns }, { data: words }] = await Promise.all([
+      supabase
+        .from('workspace_members')
+        .select('user_id,role,can_send_messages,can_report_messages')
+        .eq('workspace_id', workspaceId),
       supabase.from('warnings').select('user_id').eq('workspace_id', workspaceId),
       supabase.from('banned_words').select('id,word').eq('workspace_id', workspaceId).order('word'),
     ]);
 
-    const userIds = (wm || []).map((m: any) => m.user_id);
+    let memberData = wm;
+    if (wmErr) {
+      const { data: fallbackWm } = await supabase
+        .from('workspace_members')
+        .select('user_id,role')
+        .eq('workspace_id', workspaceId);
+      memberData = (fallbackWm || []).map((m: any) => ({
+        ...m,
+        can_send_messages: true,
+        can_report_messages: true,
+      }));
+    }
+
+    const userIds = (memberData || []).map((m: any) => m.user_id);
     const profileMap = new Map<string, ProfileSummary>();
     if (userIds.length > 0) {
       const { data: profs } = await supabase
@@ -193,9 +262,11 @@ export default function App() {
     }
 
     setMembers(
-      (wm || []).map((m: any) => ({
+      (memberData || []).map((m: any) => ({
         user_id: m.user_id,
         role: m.role,
+        can_send_messages: m.can_send_messages ?? true,
+        can_report_messages: m.can_report_messages ?? true,
         profiles: profileMap.get(m.user_id),
         warningCount: warnCounts.get(m.user_id) || 0,
       }))
@@ -207,13 +278,33 @@ export default function App() {
     if (!workspace || !session) return;
     let live = true;
     (async () => {
-      const { data: mem } = await supabase
+      const { data: mem, error: memErr } = await supabase
         .from('workspace_members')
-        .select('role')
+        .select('role,can_send_messages,can_report_messages')
         .eq('workspace_id', workspace.id)
         .eq('user_id', session.user.id)
         .maybeSingle();
-      if (mem) setProfile((p: any) => ({ ...p, role: mem.role }));
+
+      let role: 'admin' | 'member' | 'guest' = 'member';
+      let canSend = true;
+      let canReport = true;
+
+      if (!memErr && mem) {
+        role = mem.role;
+        canSend = mem.can_send_messages ?? true;
+        canReport = mem.can_report_messages ?? true;
+      } else {
+        const { data: fallbackMem } = await supabase
+          .from('workspace_members')
+          .select('role')
+          .eq('workspace_id', workspace.id)
+          .eq('user_id', session.user.id)
+          .maybeSingle();
+        if (fallbackMem) role = fallbackMem.role;
+      }
+
+      if (!live) return;
+      setMyPermissions({ role, canSend, canReport });
 
       const { data: cs } = await supabase
         .from('channels')
@@ -225,14 +316,22 @@ export default function App() {
       const first = (cs || [])[0] as Channel | undefined;
       setChannel(first || null);
 
-      if (mem?.role === 'admin' || isAdmin) {
+      if (role === 'admin') {
         await loadAdminExtras(workspace.id);
       }
     })();
     return () => {
       live = false;
     };
-  }, [workspace?.id, isAdmin, session?.user?.id]);
+  }, [workspace?.id, session?.user?.id]);
+
+  const loadChannelMembers = async (channelId: string) => {
+    const { data } = await supabase
+      .from('channel_members')
+      .select('user_id')
+      .eq('channel_id', channelId);
+    setChannelMemberIds((data || []).map((r: any) => r.user_id));
+  };
 
   useEffect(() => {
     if (!workspace || !channel) return;
@@ -247,6 +346,7 @@ export default function App() {
       if (live) setMessages((data || []) as any);
     };
     load();
+    if (isAdmin) loadChannelMembers(channel.id);
     const sub = supabase
       .channel('feed-' + channel.id)
       .on(
@@ -259,7 +359,7 @@ export default function App() {
       live = false;
       supabase.removeChannel(sub);
     };
-  }, [workspace?.id, channel?.id]);
+  }, [workspace?.id, channel?.id, isAdmin]);
 
   useEffect(() => {
     if (!workspace || !isAdmin) return;
@@ -311,7 +411,7 @@ export default function App() {
 
   const send = async (e: React.FormEvent | React.KeyboardEvent) => {
     e.preventDefault();
-    if (!draft.trim() || !channel) return;
+    if (!draft.trim() || !channel || !myPermissions.canSend) return;
     setBusy(true);
     const { error } = await supabase.rpc('send_message', {
       p_channel_id: channel.id,
@@ -327,6 +427,7 @@ export default function App() {
   };
 
   const report = async (m: Message) => {
+    if (!myPermissions.canReport) return;
     const reason = window.prompt(
       'Report reason: Harassment, Spam, Confidential Leak, Offensive Language, or Other'
     );
@@ -337,7 +438,7 @@ export default function App() {
       p_source: 'manual',
     });
     if (error) setError(error.message);
-    else notify('Report sent to moderators');
+    else notify('Report sent to moderators (24h SLA started)');
   };
 
   const action = async (r: Report, kind: 'approve' | 'remove' | 'warn') => {
@@ -353,8 +454,16 @@ export default function App() {
     });
     if (error) setError(error.message);
     else {
+      const resolvedAt = new Date().toISOString();
+      const withinSla = Date.now() <= getDueAtMs(r);
       notify(kind === 'warn' ? 'Warning issued' : kind === 'remove' ? 'Message removed' : 'Report approved');
-      setReports((rs) => rs.map((x) => (x.id === r.id ? { ...x, status: 'resolved' } : x)));
+      setReports((rs) =>
+        rs.map((x) =>
+          x.id === r.id
+            ? { ...x, status: 'resolved', resolved_at: resolvedAt, resolved_within_sla: withinSla }
+            : x
+        )
+      );
       if (workspace) await loadAdminExtras(workspace.id);
     }
   };
@@ -376,37 +485,25 @@ export default function App() {
     setModalValue('');
   };
 
-  const createChannel = async () => {
+  const createChannelWithAccess = async () => {
     if (!modalValue.trim() || !workspace) return;
-    const { error } = await supabase.rpc('create_channel', {
+    const { data: newChannelId, error } = await supabase.rpc('create_channel', {
       p_workspace_id: workspace.id,
       p_name: modalValue.trim(),
-      p_private: false,
-    });
-    if (error) setError(error.message);
-    else {
-      const { data: cs } = await supabase
-        .from('channels')
-        .select('id,name,is_private')
-        .eq('workspace_id', workspace.id)
-        .order('name');
-      setChannels(cs || []);
-      setModal('');
-      setModalValue('');
-      notify('Channel created');
-    }
-  };
-
-  const createPrivateChannel = async () => {
-    if (!modalValue.trim() || !workspace) return;
-    const { data, error } = await supabase.rpc('create_channel', {
-      p_workspace_id: workspace.id,
-      p_name: modalValue.trim(),
-      p_private: true,
+      p_private: newChannelPrivate,
     });
     if (error) {
       setError(error.message);
       return;
+    }
+    if (newChannelId && selectedUserIds.length > 0) {
+      for (const uid of selectedUserIds) {
+        await supabase.rpc('set_channel_member', {
+          p_channel_id: newChannelId,
+          p_user_id: uid,
+          p_can_access: true,
+        });
+      }
     }
     const { data: cs } = await supabase
       .from('channels')
@@ -414,42 +511,79 @@ export default function App() {
       .eq('workspace_id', workspace.id)
       .order('name');
     setChannels(cs || []);
-    setChannel((cs || []).find((c: any) => c.id === data) || null);
+    const created = (cs || []).find((c: any) => c.id === newChannelId);
+    if (created) setChannel(created);
     setModal('');
     setModalValue('');
-    notify('Private channel created');
+    setSelectedUserIds([]);
+    setNewChannelPrivate(false);
+    notify(newChannelPrivate ? 'Private channel created' : 'Channel created');
   };
 
-  const managePrivateMembers = async () => {
-    if (!channel?.is_private) return;
-    const memberEmail = window.prompt(
-      'Enter the workspace member email to add or remove from this private channel.'
-    );
-    if (!memberEmail) return;
-    const { data: person } = await supabase
-      .from('profiles')
-      .select('id')
-      .eq('email', memberEmail.trim())
-      .maybeSingle();
-    if (!person) {
-      setError('Member not found');
-      return;
-    }
-    const add = window.confirm('Press OK to grant access. Press Cancel to remove access.');
-    const { error } = await supabase.rpc('set_private_channel_member', {
+  const toggleChannelAccess = async (userId: string, currentlyHasAccess: boolean) => {
+    if (!channel) return;
+    const { error } = await supabase.rpc('set_channel_member', {
       p_channel_id: channel.id,
-      p_user_id: person.id,
-      p_can_access: add,
+      p_user_id: userId,
+      p_can_access: !currentlyHasAccess,
+    });
+    if (error) {
+      if (channel.is_private && error.message.includes('Could not find the function')) {
+        const fallback = await supabase.rpc('set_private_channel_member', {
+          p_channel_id: channel.id,
+          p_user_id: userId,
+          p_can_access: !currentlyHasAccess,
+        });
+        if (fallback.error) {
+          setError(fallback.error.message);
+          return;
+        }
+      } else {
+        setError(error.message);
+        return;
+      }
+    }
+    setChannelMemberIds((prev) =>
+      currentlyHasAccess ? prev.filter((id) => id !== userId) : [...prev, userId]
+    );
+    notify(currentlyHasAccess ? 'Channel access revoked' : 'Channel access granted');
+  };
+
+  const updateMemberPermissions = async (
+    userId: string,
+    role: 'member' | 'guest',
+    canSend: boolean,
+    canReport: boolean
+  ) => {
+    if (!workspace) return;
+    const { error } = await supabase.rpc('update_member_permissions', {
+      p_workspace_id: workspace.id,
+      p_user_id: userId,
+      p_role: role,
+      p_can_send: canSend,
+      p_can_report: canReport,
     });
     if (error) {
       setError(
         error.message.includes('Could not find the function')
-          ? 'Private channel member management is not enabled in the current database schema.'
+          ? 'Run supabase/migrations/003_guest_and_sla.sql in Supabase SQL Editor to enable guest permissions.'
           : error.message
       );
-    } else {
-      notify(add ? 'Private channel access granted' : 'Private channel access removed');
+      return;
     }
+    setMembers((ms) =>
+      ms.map((m) =>
+        m.user_id === userId
+          ? {
+              ...m,
+              role,
+              can_send_messages: role === 'guest' ? canSend : true,
+              can_report_messages: role === 'guest' ? canReport : true,
+            }
+          : m
+      )
+    );
+    notify('Permissions updated');
   };
 
   const removeMember = async (userId: string) => {
@@ -471,16 +605,32 @@ export default function App() {
 
   const invite = async () => {
     if (!modalValue.trim() || !workspace) return;
-    const { data, error } = await supabase.rpc('create_invite', {
+    let res = await supabase.rpc('create_invite_with_access', {
       p_workspace_id: workspace.id,
       p_email: modalValue.trim(),
+      p_role: inviteRole,
+      p_channel_ids: inviteRole === 'guest' ? selectedChannelIds : null,
     });
-    if (error) setError(error.message);
+
+    if (res.error && res.error.message.includes('Could not find the function')) {
+      if (inviteRole === 'guest') {
+        setError('Run supabase/migrations/003_guest_and_sla.sql to invite guest accounts.');
+        return;
+      }
+      res = await supabase.rpc('create_invite', {
+        p_workspace_id: workspace.id,
+        p_email: modalValue.trim(),
+      });
+    }
+
+    if (res.error) setError(res.error.message);
     else {
-      await navigator.clipboard.writeText(location.origin + '/?invite=' + data);
-      notify('Invite link copied');
+      await navigator.clipboard.writeText(location.origin + '/?invite=' + res.data);
+      notify(inviteRole === 'guest' ? 'Guest invite link copied' : 'Invite link copied');
       setModal('');
       setModalValue('');
+      setInviteRole('member');
+      setSelectedChannelIds([]);
     }
   };
 
@@ -520,10 +670,23 @@ export default function App() {
     }
   };
 
-  const filteredReports = useMemo(
-    () => reports.filter((r) => (tab === 'moderation' ? r.status === 'pending' : true)),
-    [reports, tab]
+  const pendingReports = useMemo(() => reports.filter((r) => r.status === 'pending'), [reports]);
+  const overdueReports = useMemo(
+    () => pendingReports.filter((r) => isReportOverdue(r, nowTick)),
+    [pendingReports, nowTick]
   );
+  const completedReports = useMemo(() => reports.filter((r) => r.status === 'resolved'), [reports]);
+  const withinSlaCompletedCount = useMemo(
+    () => completedReports.filter((r) => wasResolvedWithinSla(r)).length,
+    [completedReports]
+  );
+
+  const filteredReports = useMemo(() => {
+    if (reportFilter === 'pending') return pendingReports;
+    if (reportFilter === 'overdue') return overdueReports;
+    if (reportFilter === 'completed') return completedReports;
+    return reports;
+  }, [reports, pendingReports, overdueReports, completedReports, reportFilter]);
 
   const visibleMessages = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -662,6 +825,8 @@ export default function App() {
           ? 'Members'
           : 'Audit log';
 
+  const hasGuests = members.some((m) => m.role === 'guest');
+
   return (
     <div className="app-shell">
       <aside className="sidebar">
@@ -685,15 +850,17 @@ export default function App() {
         <div className="side-section">
           <div className="section-title">
             WORKSPACE{' '}
-            <button
-              title="Create workspace"
-              onClick={() => {
-                setModal('workspace');
-                setModalValue('');
-              }}
-            >
-              <Plus size={15} />
-            </button>
+            {!isGuest && (
+              <button
+                title="Create workspace"
+                onClick={() => {
+                  setModal('workspace');
+                  setModalValue('');
+                }}
+              >
+                <Plus size={15} />
+              </button>
+            )}
           </div>
           <button
             className={'nav-item ' + (tab === 'chat' ? 'active' : '')}
@@ -708,6 +875,8 @@ export default function App() {
               onClick={() => {
                 setModal('invite');
                 setModalValue('');
+                setInviteRole('member');
+                setSelectedChannelIds([]);
               }}
             >
               <Users size={16} />
@@ -720,7 +889,7 @@ export default function App() {
               onClick={() => setTab('members')}
             >
               <Users size={16} />
-              Members
+              Members & Guests
             </button>
           )}
           <div className="section-title channel-label">
@@ -731,6 +900,8 @@ export default function App() {
                 onClick={() => {
                   setModal('channel');
                   setModalValue('');
+                  setNewChannelPrivate(false);
+                  setSelectedUserIds([]);
                 }}
               >
                 <Plus size={15} />
@@ -750,7 +921,11 @@ export default function App() {
               <span>{c.name}</span>
             </button>
           ))}
-          {!channels.length && <div className="empty-side">No channels yet</div>}
+          {!channels.length && (
+            <div className="empty-side">
+              {isGuest ? 'No channels assigned to you yet' : 'No channels yet'}
+            </div>
+          )}
         </div>
         <div className="side-spacer" />
         <div className="side-bottom">
@@ -762,7 +937,15 @@ export default function App() {
             <div className="avatar me">{initials(profile?.display_name || session.user.email)}</div>
             <div className="user-meta">
               <b>{profile?.display_name || session.user.email?.split('@')[0]}</b>
-              <small>{isAdmin ? 'Workspace admin' : 'Member'}</small>
+              <small>
+                {isAdmin
+                  ? 'Workspace admin'
+                  : isGuest
+                    ? myPermissions.canSend
+                      ? 'Guest · Limited'
+                      : 'Guest · Read-only'
+                    : 'Member'}
+              </small>
             </div>
             <button title="Sign out" onClick={() => supabase.auth.signOut()}>
               <LogOut size={16} />
@@ -777,6 +960,7 @@ export default function App() {
             <span>{workspace?.name || 'Workspace'}</span>
             <span className="slash">/</span>
             <b>{crumbTitle}</b>
+            {isGuest && <span className="guest-pill">Guest access</span>}
           </div>
           <div className="top-actions">
             <div className="search">
@@ -822,17 +1006,23 @@ export default function App() {
                 <div>
                   <div className="eyebrow">CHANNEL</div>
                   <h1>
-                    <Hash size={20} />
+                    {channel?.is_private ? <LockKeyhole size={18} /> : <Hash size={20} />}
                     {channel?.name || 'Select a channel'}
                   </h1>
-                  <p>Keep your team in the loop. Reports go directly to workspace moderators.</p>
+                  <p>Keep your team in the loop. Reports go directly to workspace moderators (24h SLA).</p>
                 </div>
                 <div className="head-right">
                   <span className="secure-pill">
-                    <span /> Protected
+                    <span /> {channel?.is_private ? 'Private' : 'Protected'}
                   </span>
-                  {isAdmin && channel?.is_private && (
-                    <button className="secondary" onClick={managePrivateMembers}>
+                  {isAdmin && channel && (channel.is_private || hasGuests) && (
+                    <button
+                      className="secondary"
+                      onClick={() => {
+                        loadChannelMembers(channel.id);
+                        setModal('access');
+                      }}
+                    >
                       Manage access
                     </button>
                   )}
@@ -849,11 +1039,13 @@ export default function App() {
                     <p>
                       {searchQuery.trim() ? (
                         <>No messages matched "{searchQuery.trim()}".</>
-                      ) : (
+                      ) : channel ? (
                         <>
-                          This is the beginning of <b>#{channel?.name}</b>. Send a message to start the
+                          This is the beginning of <b>#{channel.name}</b>. Send a message to start the
                           conversation.
                         </>
+                      ) : (
+                        <>Select an assigned channel from the sidebar.</>
                       )}
                     </p>
                   </div>
@@ -869,37 +1061,45 @@ export default function App() {
                           <time>{time(m.created_at)}</time>
                         </div>
                         <p>{m.content}</p>
-                        <button className="report-btn" onClick={() => report(m)}>
-                          <Flag size={13} /> Report message
-                        </button>
+                        {myPermissions.canReport && (
+                          <button className="report-btn" onClick={() => report(m)}>
+                            <Flag size={13} /> Report message
+                          </button>
+                        )}
                       </div>
                     </article>
                   ))
                 )}
               </div>
 
-              <form className="composer" onSubmit={send}>
-                <div className="composer-box">
-                  <textarea
-                    value={draft}
-                    onChange={(e) => setDraft(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter' && !e.shiftKey) {
-                        e.preventDefault();
-                        send(e);
-                      }
-                    }}
-                    placeholder={`Message #${channel?.name || 'channel'}`}
-                    rows={2}
-                  />
-                  <div className="composer-foot">
-                    <span>Messages are checked against workspace safety rules.</span>
-                    <button className="send-btn" disabled={!draft.trim() || busy} title="Send message">
-                      <Send size={16} />
-                    </button>
+              {myPermissions.canSend ? (
+                <form className="composer" onSubmit={send}>
+                  <div className="composer-box">
+                    <textarea
+                      value={draft}
+                      onChange={(e) => setDraft(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' && !e.shiftKey) {
+                          e.preventDefault();
+                          send(e);
+                        }
+                      }}
+                      placeholder={`Message #${channel?.name || 'channel'}`}
+                      rows={2}
+                    />
+                    <div className="composer-foot">
+                      <span>Messages are checked against workspace safety rules.</span>
+                      <button className="send-btn" disabled={!draft.trim() || busy || !channel} title="Send message">
+                        <Send size={16} />
+                      </button>
+                    </div>
                   </div>
+                </form>
+              ) : (
+                <div className="readonly-banner">
+                  <LockKeyhole size={15} /> Read-only guest access — you can view messages in this channel.
                 </div>
-              </form>
+              )}
             </>
           )
         ) : (
@@ -911,21 +1111,29 @@ export default function App() {
                   {tab === 'moderation'
                     ? 'Moderation queue'
                     : tab === 'members'
-                      ? 'Workspace members'
+                      ? 'Members & Guest Access'
                       : 'Audit log'}
                 </h1>
                 <p>
                   {tab === 'moderation'
-                    ? 'Review reports and keep your community safe.'
+                    ? 'Every submitted report must be acted upon within 24 hours.'
                     : tab === 'members'
-                      ? 'Manage workspace members and review warning counts.'
-                      : 'A read-only record of moderator actions.'}
+                      ? 'Manage workspace roles, guest permissions, and channel access.'
+                      : 'An immutable, SLA-tracked record of moderator actions.'}
                 </p>
               </div>
               {tab === 'moderation' && (
-                <div className="queue-count">
-                  <span className="dot-orange" />
-                  {reports.filter((r) => r.status === 'pending').length} pending
+                <div className="queue-badges">
+                  {overdueReports.length > 0 && (
+                    <div className="queue-count overdue-pill">
+                      <Clock size={13} />
+                      {overdueReports.length} overdue (&gt;24h)
+                    </div>
+                  )}
+                  <div className="queue-count">
+                    <span className="dot-orange" />
+                    {pendingReports.length} pending
+                  </div>
                 </div>
               )}
             </div>
@@ -933,8 +1141,10 @@ export default function App() {
             {tab === 'members' ? (
               <section className="members-panel">
                 <div className="queue-head">
-                  <b>Workspace members</b>
-                  <span>{members.length} members</span>
+                  <b>Workspace members & guests</b>
+                  <span>
+                    {members.length} total · {members.filter((m) => m.role === 'guest').length} guests
+                  </span>
                 </div>
                 {members.map((m) => (
                   <div className="member-row" key={m.user_id}>
@@ -942,92 +1152,203 @@ export default function App() {
                       {initials(m.profiles?.display_name || m.profiles?.email || 'U')}
                     </div>
                     <div className="member-info">
-                      <b>{m.profiles?.display_name || m.profiles?.email || m.user_id}</b>
+                      <div className="member-name-row">
+                        <b>{m.profiles?.display_name || m.profiles?.email || m.user_id}</b>
+                        <span className={'role-badge ' + m.role}>{m.role}</span>
+                      </div>
                       <small>
-                        {m.role} · {m.warningCount} {m.warningCount === 1 ? 'warning' : 'warnings'}
+                        {m.warningCount} {m.warningCount === 1 ? 'warning' : 'warnings'}
+                        {m.role === 'guest' &&
+                          ` · ${m.can_send_messages ? 'Can send' : 'Read-only'} · ${
+                            m.can_report_messages ? 'Can report' : 'No reporting'
+                          }`}
                       </small>
                     </div>
-                    {m.user_id !== session.user.id && (
-                      <button className="remove" onClick={() => removeMember(m.user_id)}>
-                        Remove
-                      </button>
+                    {m.user_id !== session.user.id && m.role !== 'admin' && (
+                      <div className="member-controls">
+                        <select
+                          aria-label="Member role"
+                          value={m.role}
+                          onChange={(e) =>
+                            updateMemberPermissions(
+                              m.user_id,
+                              e.target.value as 'member' | 'guest',
+                              m.can_send_messages,
+                              m.can_report_messages
+                            )
+                          }
+                        >
+                          <option value="member">Member</option>
+                          <option value="guest">Guest</option>
+                        </select>
+                        {m.role === 'guest' && (
+                          <>
+                            <label className="perm-toggle">
+                              <input
+                                type="checkbox"
+                                checked={m.can_send_messages}
+                                onChange={(e) =>
+                                  updateMemberPermissions(
+                                    m.user_id,
+                                    'guest',
+                                    e.target.checked,
+                                    m.can_report_messages
+                                  )
+                                }
+                              />
+                              Send
+                            </label>
+                            <label className="perm-toggle">
+                              <input
+                                type="checkbox"
+                                checked={m.can_report_messages}
+                                onChange={(e) =>
+                                  updateMemberPermissions(
+                                    m.user_id,
+                                    'guest',
+                                    m.can_send_messages,
+                                    e.target.checked
+                                  )
+                                }
+                              />
+                              Report
+                            </label>
+                          </>
+                        )}
+                        <button className="remove" onClick={() => removeMember(m.user_id)}>
+                          Remove
+                        </button>
+                      </div>
                     )}
                   </div>
                 ))}
               </section>
             ) : tab === 'moderation' ? (
               <>
-                <div className="metrics">
+                <div className="metrics metrics-4">
                   <div>
                     <span>Pending review</span>
-                    <b>{reports.filter((r) => r.status === 'pending').length}</b>
+                    <b>{pendingReports.length}</b>
                     <small>Awaiting moderator action</small>
                   </div>
+                  <div className={overdueReports.length > 0 ? 'metric-alert' : ''}>
+                    <span>Overdue (&gt;24h)</span>
+                    <b>{overdueReports.length}</b>
+                    <small>Past 24-hour SLA deadline</small>
+                  </div>
                   <div>
-                    <span>Automatically flagged</span>
+                    <span>Completed</span>
+                    <b>{completedReports.length}</b>
+                    <small>{withinSlaCompletedCount} resolved within 24h</small>
+                  </div>
+                  <div>
+                    <span>Auto-flagged</span>
                     <b>{reports.filter((r) => r.source === 'automatic').length}</b>
                     <small>Detected by safety rules</small>
                   </div>
-                  <div>
-                    <span>Resolved</span>
-                    <b>{reports.filter((r) => r.status === 'resolved').length}</b>
-                    <small>Reviewed by your team</small>
-                  </div>
                 </div>
+
                 <div className="queue-head">
-                  <b>Reports</b>
-                  <span>Newest first</span>
+                  <div className="filter-pills">
+                    {(
+                      [
+                        ['pending', `Pending (${pendingReports.length})`],
+                        ['overdue', `Overdue (${overdueReports.length})`],
+                        ['completed', `Completed (${completedReports.length})`],
+                        ['all', `All (${reports.length})`],
+                      ] as const
+                    ).map(([key, label]) => (
+                      <button
+                        key={key}
+                        className={'filter-pill ' + (reportFilter === key ? 'active' : '')}
+                        onClick={() => setReportFilter(key)}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                  <span>24-hour action SLA</span>
                 </div>
+
                 <div className="report-list">
-                  {filteredReports.map((r) => (
-                    <div className="report-card" key={r.id}>
-                      <div className="report-top">
-                        <span className={'status ' + (r.status === 'pending' ? 'pending' : 'resolved')}>
-                          {r.status === 'pending' ? 'Needs review' : 'Resolved'}
-                        </span>
-                        <span className={'source ' + (r.source === 'automatic' ? 'auto' : 'manual')}>
-                          {r.source === 'automatic' ? <AlertTriangle size={13} /> : <Flag size={13} />}{' '}
-                          {r.source === 'automatic' ? 'Automatic flag' : 'Member report'}
-                        </span>
-                        <time>{time(r.created_at)}</time>
-                      </div>
-                      <div className="report-reason">{r.reason}</div>
-                      <blockquote>{r.messages?.content || '[Message unavailable]'}</blockquote>
-                      <div className="report-meta">
-                        <span>
-                          By <b>{r.messages?.profiles?.display_name || r.messages?.profiles?.email || 'Member'}</b>
-                        </span>
-                        <span>
-                          {r.source === 'automatic'
-                            ? 'Flagged automatically'
-                            : `Reported by ${r.reporter?.display_name || r.reporter?.email || 'member'}`}
-                        </span>
-                      </div>
-                      {r.status === 'pending' && (
-                        <div className="report-actions">
-                          <button className="approve" onClick={() => action(r, 'approve')}>
-                            <Check size={14} />
-                            Approve
-                          </button>
-                          <button className="warn" onClick={() => action(r, 'warn')}>
-                            <AlertTriangle size={14} />
-                            Warn user
-                          </button>
-                          <button className="remove" onClick={() => action(r, 'remove')}>
-                            <X size={14} />
-                            Remove message
-                          </button>
+                  {filteredReports.map((r) => {
+                    const dueMs = getDueAtMs(r);
+                    const remainingMs = dueMs - nowTick;
+                    const overdue = isReportOverdue(r, nowTick);
+                    const withinSla = wasResolvedWithinSla(r);
+
+                    return (
+                      <div className={'report-card ' + (overdue ? 'report-overdue' : '')} key={r.id}>
+                        <div className="report-top">
+                          <span className={'status ' + (r.status === 'pending' ? 'pending' : 'resolved')}>
+                            {r.status === 'pending' ? 'Needs review' : 'Completed'}
+                          </span>
+                          <span className={'source ' + (r.source === 'automatic' ? 'auto' : 'manual')}>
+                            {r.source === 'automatic' ? <AlertTriangle size={13} /> : <Flag size={13} />}{' '}
+                            {r.source === 'automatic' ? 'Automatic flag' : 'Member report'}
+                          </span>
+                          {r.status === 'pending' ? (
+                            <span className={'sla-badge ' + (overdue ? 'sla-breached' : 'sla-ok')}>
+                              <Clock size={12} />
+                              {overdue
+                                ? `Overdue by ${formatDuration(remainingMs)}`
+                                : `Due in ${formatDuration(remainingMs)}`}
+                            </span>
+                          ) : (
+                            <span className={'sla-badge ' + (withinSla ? 'sla-met' : 'sla-breached')}>
+                              <Clock size={12} />
+                              {withinSla ? 'Resolved within 24h' : 'Resolved overdue'}
+                            </span>
+                          )}
+                          <time>{time(r.created_at)}</time>
                         </div>
-                      )}
-                    </div>
-                  ))}
+                        <div className="report-reason">{r.reason}</div>
+                        <blockquote>{r.messages?.content || '[Message unavailable]'}</blockquote>
+                        <div className="report-meta">
+                          <span>
+                            By{' '}
+                            <b>
+                              {r.messages?.profiles?.display_name ||
+                                r.messages?.profiles?.email ||
+                                'Member'}
+                            </b>
+                          </span>
+                          <span>
+                            {r.source === 'automatic'
+                              ? 'Flagged automatically'
+                              : `Reported by ${r.reporter?.display_name || r.reporter?.email || 'member'}`}
+                          </span>
+                          <span>
+                            Deadline: {new Date(dueMs).toLocaleString()}
+                            {r.resolved_at ? ` · Resolved ${new Date(r.resolved_at).toLocaleString()}` : ''}
+                          </span>
+                        </div>
+                        {r.status === 'pending' && (
+                          <div className="report-actions">
+                            <button className="approve" onClick={() => action(r, 'approve')}>
+                              <Check size={14} />
+                              Approve
+                            </button>
+                            <button className="warn" onClick={() => action(r, 'warn')}>
+                              <AlertTriangle size={14} />
+                              Warn user
+                            </button>
+                            <button className="remove" onClick={() => action(r, 'remove')}>
+                              <X size={14} />
+                              Remove message
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
                   {!filteredReports.length && (
                     <div className="queue-empty">
                       <div className="empty-icon">
                         <Shield size={22} />
                       </div>
-                      <h3>Queue is clear</h3>
-                      <p>New reports will appear here for review.</p>
+                      <h3>No reports in this view</h3>
+                      <p>Switch filters or check back when new reports are submitted.</p>
                     </div>
                   )}
                 </div>
@@ -1055,15 +1376,16 @@ export default function App() {
               </>
             ) : (
               <div className="audit-table">
-                <div className="audit-row audit-header">
+                <div className="audit-row audit-header audit-row-6">
                   <span>MODERATOR</span>
                   <span>ACTION</span>
                   <span>AFFECTED USER</span>
                   <span>REASON</span>
+                  <span>24H SLA</span>
                   <span>TIME</span>
                 </div>
                 {audits.map((r: any) => (
-                  <div className="audit-row" key={r.id}>
+                  <div className="audit-row audit-row-6" key={r.id}>
                     <span>{r.moderator?.display_name || r.moderator?.email || 'Moderator'}</span>
                     <span>
                       <span className="audit-action">
@@ -1073,6 +1395,15 @@ export default function App() {
                     </span>
                     <span>{r.affected?.display_name || r.affected?.email || 'Member'}</span>
                     <span>{r.reason}</span>
+                    <span>
+                      {r.sla_status === 'within_24h' ? (
+                        <span className="sla-badge sla-met">Within 24h</span>
+                      ) : r.sla_status === 'overdue' ? (
+                        <span className="sla-badge sla-breached">Overdue</span>
+                      ) : (
+                        '—'
+                      )}
+                    </span>
                     <span>{new Date(r.created_at).toLocaleString()}</span>
                   </div>
                 ))}
@@ -1103,7 +1434,7 @@ export default function App() {
             onClick={() => setTab('moderation')}
           >
             <Shield size={16} /> ModDesk
-            {reports.some((r) => r.status === 'pending') && <i />}
+            {pendingReports.length > 0 && <i />}
           </button>
           <button className={tab === 'audit' ? 'selected' : ''} onClick={() => setTab('audit')}>
             <Settings size={16} /> Audit log
@@ -1129,76 +1460,218 @@ export default function App() {
                 : modal === 'channel'
                   ? 'Create a channel'
                   : modal === 'invite'
-                    ? 'Invite a teammate'
-                    : 'Manage safety words'}
+                    ? 'Invite a teammate or guest'
+                    : modal === 'access'
+                      ? `Manage #${channel?.name || 'channel'} access`
+                      : 'Manage safety words'}
             </h2>
             <p>
               {modal === 'workspace'
                 ? 'A workspace brings your team and conversations together.'
                 : modal === 'channel'
-                  ? 'Create a public or private channel for your workspace.'
+                  ? 'Choose whether this channel is open to all members or restricted to selected users.'
                   : modal === 'invite'
-                    ? 'Create a single use invite link for a teammate.'
-                    : 'Add words to your case-insensitive detection list, one per line.'}
+                    ? 'Create a single-use invite link with Member or restricted Guest access.'
+                    : modal === 'access'
+                      ? 'Grant or revoke access for guests and private channel members.'
+                      : 'Add words to your case-insensitive detection list, one per line.'}
             </p>
-            {modal === 'words' && bannedWords.length > 0 && (
-              <div className="word-chips">
-                {bannedWords.map((w) => (
-                  <span className="word-chip" key={w.id}>
-                    {w.word}
-                    <button type="button" title="Remove word" onClick={() => deleteWord(w.word)}>
-                      <X size={12} />
-                    </button>
-                  </span>
-                ))}
-              </div>
-            )}
-            <form
-              onSubmit={(e) => {
-                e.preventDefault();
-                if (modal === 'workspace') createWorkspace();
-                else if (modal === 'channel') createChannel();
-                else if (modal === 'invite') invite();
-                else saveWords();
-              }}
-            >
-              {modal === 'words' ? (
-                <textarea
-                  className="word-input"
-                  autoFocus
-                  value={modalValue}
-                  onChange={(e) => setModalValue(e.target.value)}
-                  placeholder={'word one\nword two'}
-                  rows={5}
-                />
-              ) : (
-                <input
-                  autoFocus
-                  value={modalValue}
-                  onChange={(e) => setModalValue(e.target.value)}
-                  placeholder={modal === 'invite' ? 'teammate@company.com' : 'Name'}
-                  type={modal === 'invite' ? 'email' : 'text'}
-                />
-              )}
-              <div className="modal-buttons">
-                <button type="button" className="secondary" onClick={() => setModal('')}>
-                  Cancel
-                </button>
-                {modal === 'channel' && (
-                  <button
-                    type="button"
-                    className="secondary"
-                    disabled={!modalValue.trim()}
-                    onClick={createPrivateChannel}
-                  >
-                    Create private
-                  </button>
+
+            {modal === 'access' ? (
+              <div className="access-list">
+                {members
+                  .filter((m) => m.role !== 'admin')
+                  .map((m) => {
+                    const hasAccess = channelMemberIds.includes(m.user_id);
+                    const effectiveAccess =
+                      m.role === 'guest' ? hasAccess : !channel?.is_private || hasAccess;
+                    return (
+                      <div className="access-row" key={m.user_id}>
+                        <div>
+                          <b>{m.profiles?.display_name || m.profiles?.email || m.user_id}</b>
+                          <small>
+                            {m.role} ·{' '}
+                            {effectiveAccess
+                              ? 'Has access'
+                              : m.role === 'guest'
+                                ? 'Restricted'
+                                : 'No access'}
+                          </small>
+                        </div>
+                        {m.role === 'guest' || channel?.is_private ? (
+                          <button
+                            type="button"
+                            className={hasAccess ? 'remove' : 'approve'}
+                            onClick={() => toggleChannelAccess(m.user_id, hasAccess)}
+                          >
+                            {hasAccess ? 'Revoke' : 'Grant access'}
+                          </button>
+                        ) : (
+                          <span className="muted-tag">Public access</span>
+                        )}
+                      </div>
+                    );
+                  })}
+                {members.filter((m) => m.role !== 'admin').length === 0 && (
+                  <p className="empty-side">No non-admin members or guests in this workspace yet.</p>
                 )}
-                <button className="primary" disabled={!modalValue.trim()}>
-                  {modal === 'invite' ? 'Create invite' : modal === 'words' ? 'Save list' : 'Create'}
-                </button>
+                <div className="modal-buttons">
+                  <button type="button" className="primary" onClick={() => setModal('')}>
+                    Done
+                  </button>
+                </div>
               </div>
-            </form>
+            ) : (
+              <>
+                {modal === 'words' && bannedWords.length > 0 && (
+                  <div className="word-chips">
+                    {bannedWords.map((w) => (
+                      <span className="word-chip" key={w.id}>
+                        {w.word}
+                        <button type="button" title="Remove word" onClick={() => deleteWord(w.word)}>
+                          <X size={12} />
+                        </button>
+                      </span>
+                    ))}
+                  </div>
+                )}
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    if (modal === 'workspace') createWorkspace();
+                    else if (modal === 'channel') createChannelWithAccess();
+                    else if (modal === 'invite') invite();
+                    else saveWords();
+                  }}
+                >
+                  {modal === 'words' ? (
+                    <textarea
+                      className="word-input"
+                      autoFocus
+                      value={modalValue}
+                      onChange={(e) => setModalValue(e.target.value)}
+                      placeholder={'word one\nword two'}
+                      rows={5}
+                    />
+                  ) : (
+                    <input
+                      autoFocus
+                      value={modalValue}
+                      onChange={(e) => setModalValue(e.target.value)}
+                      placeholder={modal === 'invite' ? 'teammate@company.com' : 'Name'}
+                      type={modal === 'invite' ? 'email' : 'text'}
+                    />
+                  )}
+
+                  {modal === 'invite' && (
+                    <div className="modal-extra">
+                      <div className="role-picker">
+                        <button
+                          type="button"
+                          className={'role-opt ' + (inviteRole === 'member' ? 'active' : '')}
+                          onClick={() => setInviteRole('member')}
+                        >
+                          <b>Member</b>
+                          <small>Full access to public channels</small>
+                        </button>
+                        <button
+                          type="button"
+                          className={'role-opt ' + (inviteRole === 'guest' ? 'active' : '')}
+                          onClick={() => setInviteRole('guest')}
+                        >
+                          <b>Guest</b>
+                          <small>Restricted to selected channels</small>
+                        </button>
+                      </div>
+                      {inviteRole === 'guest' && channels.length > 0 && (
+                        <div className="check-group">
+                          <span className="check-label">Allowed channels for this guest:</span>
+                          {channels.map((c) => (
+                            <label className="check-item" key={c.id}>
+                              <input
+                                type="checkbox"
+                                checked={selectedChannelIds.includes(c.id)}
+                                onChange={(e) =>
+                                  setSelectedChannelIds((prev) =>
+                                    e.target.checked
+                                      ? [...prev, c.id]
+                                      : prev.filter((id) => id !== c.id)
+                                  )
+                                }
+                              />
+                              <span>#{c.name}</span>
+                            </label>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {modal === 'channel' && (
+                    <div className="modal-extra">
+                      <div className="role-picker">
+                        <button
+                          type="button"
+                          className={'role-opt ' + (!newChannelPrivate ? 'active' : '')}
+                          onClick={() => setNewChannelPrivate(false)}
+                        >
+                          <b>Public</b>
+                          <small>All members (guests only if granted)</small>
+                        </button>
+                        <button
+                          type="button"
+                          className={'role-opt ' + (newChannelPrivate ? 'active' : '')}
+                          onClick={() => setNewChannelPrivate(true)}
+                        >
+                          <b>Private / Restricted</b>
+                          <small>Only explicitly granted users</small>
+                        </button>
+                      </div>
+                      {members.filter((m) => m.role !== 'admin').length > 0 && (
+                        <div className="check-group">
+                          <span className="check-label">
+                            Grant initial access to members / guests:
+                          </span>
+                          {members
+                            .filter((m) => m.role !== 'admin')
+                            .map((m) => (
+                              <label className="check-item" key={m.user_id}>
+                                <input
+                                  type="checkbox"
+                                  checked={selectedUserIds.includes(m.user_id)}
+                                  onChange={(e) =>
+                                    setSelectedUserIds((prev) =>
+                                      e.target.checked
+                                        ? [...prev, m.user_id]
+                                        : prev.filter((id) => id !== m.user_id)
+                                    )
+                                  }
+                                />
+                                <span>
+                                  {m.profiles?.display_name || m.profiles?.email} ({m.role})
+                                </span>
+                              </label>
+                            ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  <div className="modal-buttons">
+                    <button type="button" className="secondary" onClick={() => setModal('')}>
+                      Cancel
+                    </button>
+                    <button className="primary" disabled={!modalValue.trim()}>
+                      {modal === 'invite'
+                        ? 'Create invite'
+                        : modal === 'words'
+                          ? 'Save list'
+                          : 'Create'}
+                    </button>
+                  </div>
+                </form>
+              </>
+            )}
           </div>
         </div>
       )}
