@@ -122,6 +122,7 @@ export default function App() {
   const [modalValue, setModalValue] = useState('');
   const [inviteRole, setInviteRole] = useState<'member' | 'guest'>('member');
   const [selectedChannelIds, setSelectedChannelIds] = useState<string[]>([]);
+  const [generatedInviteUrl, setGeneratedInviteUrl] = useState('');
   const [newChannelPrivate, setNewChannelPrivate] = useState(false);
   const [selectedUserIds, setSelectedUserIds] = useState<string[]>([]);
   const [toast, setToast] = useState('');
@@ -605,6 +606,44 @@ export default function App() {
 
   const invite = async () => {
     if (!modalValue.trim() || !workspace) return;
+    setError('');
+
+    const direct = await supabase.rpc('add_or_invite_member', {
+      p_workspace_id: workspace.id,
+      p_email: modalValue.trim(),
+      p_role: inviteRole,
+      p_channel_ids: inviteRole === 'guest' ? selectedChannelIds : null,
+    });
+
+    if (!direct.error && direct.data) {
+      if (direct.data.status === 'added') {
+        await loadAdminExtras(workspace.id);
+        notify(inviteRole === 'guest' ? 'Guest added to workspace' : 'Member added to workspace');
+        setModal('');
+        setModalValue('');
+        setInviteRole('member');
+        setSelectedChannelIds([]);
+        setGeneratedInviteUrl('');
+        return;
+      }
+      if (direct.data.code) {
+        const url = location.origin + '/?invite=' + direct.data.code;
+        setGeneratedInviteUrl(url);
+        try {
+          await navigator.clipboard.writeText(url);
+          notify('Invite link copied');
+        } catch {
+          notify('Invite link created — copy it below');
+        }
+        return;
+      }
+    }
+
+    if (direct.error && !direct.error.message.includes('Could not find the function')) {
+      setError(direct.error.message);
+      return;
+    }
+
     let res = await supabase.rpc('create_invite_with_access', {
       p_workspace_id: workspace.id,
       p_email: modalValue.trim(),
@@ -625,12 +664,14 @@ export default function App() {
 
     if (res.error) setError(res.error.message);
     else {
-      await navigator.clipboard.writeText(location.origin + '/?invite=' + res.data);
-      notify(inviteRole === 'guest' ? 'Guest invite link copied' : 'Invite link copied');
-      setModal('');
-      setModalValue('');
-      setInviteRole('member');
-      setSelectedChannelIds([]);
+      const url = location.origin + '/?invite=' + res.data;
+      setGeneratedInviteUrl(url);
+      try {
+        await navigator.clipboard.writeText(url);
+        notify(inviteRole === 'guest' ? 'Guest invite link copied' : 'Invite link copied');
+      } catch {
+        notify('Invite link created — copy it below');
+      }
     }
   };
 
@@ -877,6 +918,7 @@ export default function App() {
                 setModalValue('');
                 setInviteRole('member');
                 setSelectedChannelIds([]);
+                setGeneratedInviteUrl('');
               }}
             >
               <Users size={16} />
@@ -1142,9 +1184,23 @@ export default function App() {
               <section className="members-panel">
                 <div className="queue-head">
                   <b>Workspace members & guests</b>
-                  <span>
-                    {members.length} total · {members.filter((m) => m.role === 'guest').length} guests
-                  </span>
+                  <div className="queue-badges">
+                    <span>
+                      {members.length} total · {members.filter((m) => m.role === 'guest').length} guests
+                    </span>
+                    <button
+                      className="primary"
+                      onClick={() => {
+                        setModal('invite');
+                        setModalValue('');
+                        setInviteRole('member');
+                        setSelectedChannelIds([]);
+                        setGeneratedInviteUrl('');
+                      }}
+                    >
+                      <Plus size={14} /> Add / Invite
+                    </button>
+                  </div>
                 </div>
                 {members.map((m) => (
                   <div className="member-row" key={m.user_id}>
@@ -1657,13 +1713,43 @@ export default function App() {
                     </div>
                   )}
 
+                  {modal === 'invite' && generatedInviteUrl && (
+                    <div className="invite-result">
+                      <span className="check-label">Invite link ready — share with your teammate:</span>
+                      <div className="invite-link-row">
+                        <input readOnly value={generatedInviteUrl} onFocus={(e) => e.currentTarget.select()} />
+                        <button
+                          type="button"
+                          className="secondary"
+                          onClick={async () => {
+                            try {
+                              await navigator.clipboard.writeText(generatedInviteUrl);
+                              notify('Invite link copied');
+                            } catch {
+                              notify('Select and copy the link');
+                            }
+                          }}
+                        >
+                          Copy
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
                   <div className="modal-buttons">
-                    <button type="button" className="secondary" onClick={() => setModal('')}>
-                      Cancel
+                    <button
+                      type="button"
+                      className="secondary"
+                      onClick={() => {
+                        setModal('');
+                        setGeneratedInviteUrl('');
+                      }}
+                    >
+                      {generatedInviteUrl ? 'Done' : 'Cancel'}
                     </button>
                     <button className="primary" disabled={!modalValue.trim()}>
                       {modal === 'invite'
-                        ? 'Create invite'
+                        ? 'Add / Create invite'
                         : modal === 'words'
                           ? 'Save list'
                           : 'Create'}

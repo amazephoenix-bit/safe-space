@@ -51,4 +51,7 @@
 .access-row b{display:block;font-size:12px;color:#e6e7ee}
 .access-row small{font-size:10px;color:#858a99}
 .muted-tag{font-size:10px;color:#747989}
+.invite-result{margin-top:12px;padding:10px;border:1px solid #2e3c35;background:#111c18;border-radius:8px;display:flex;flex-direction:column;gap:7px}
+.invite-link-row{display:flex;gap:8px;align-items:center}
+.invite-link-row input{flex:1;font-size:11px}
 @media(max-width:760px){.sidebar{width:64px;flex-basis:64px;padding:15px 7px}.side-brand{padding:0 9px 20px}.side-brand>span,.workspace-select .ws-name,.workspace-select>svg,.section-title,.user-meta,.user-chip button,.side-bottom .muted,.empty-side{display:none}.workspace-select{padding:7px;justify-content:center}.side-section{padding-top:18px}.nav-item{justify-content:center;padding:10px 0}.nav-item span{display:none}.user-chip{justify-content:center;padding:10px 0}.admin-tabs{left:72px;bottom:9px}.topbar{padding:0 14px}.search{width:140px}.channel-head{padding:22px 17px 16px}.channel-head p{max-width:260px}.feed{padding:15px 17px}.composer{padding:8px 14px 17px}.main-footer{padding:9px 14px}.console{padding:24px 15px 80px}.metrics{gap:6px}.metrics>div{padding:10px;display:flex;flex-direction:column;align-items:flex-start;gap:5px}.metrics b{font-size:19px;order:-1}.metrics small{font-size:9px}.audit-row{grid-template-columns:1fr 1fr;gap:8px}.audit-header{display:none}.report-actions{flex-wrap:wrap}.report-actions button{padding:7px}.secure-pill{display:none}}

@@ -267,3 +267,60 @@ revoke all on function public.set_channel_member(uuid, uuid, boolean),
 grant execute on function public.set_channel_member(uuid, uuid, boolean),
   public.update_member_permissions(uuid, uuid, text, boolean, boolean),
   public.create_invite_with_access(uuid, text, text, uuid[]) to authenticated;
+
+-- 14) Add an existing user directly by email, or create an invite link if they haven't signed up yet
+create or replace function public.add_or_invite_member(
+  p_workspace_id uuid,
+  p_email text,
+  p_role text default 'member',
+  p_channel_ids uuid[] default null
+)
+returns jsonb language plpgsql security definer set search_path = public as $$
+declare
+  clean_email text := lower(trim(p_email));
+  target_uid uuid;
+  cid uuid;
+  inv_code text;
+begin
+  if not is_admin(p_workspace_id) then
+    raise exception 'Admin access required';
+  end if;
+  if clean_email = '' or clean_email is null then
+    raise exception 'Email is required';
+  end if;
+  if p_role not in ('member', 'guest') then
+    raise exception 'Role must be member or guest';
+  end if;
+
+  select id into target_uid from auth.users where lower(email) = clean_email limit 1;
+
+  if target_uid is not null then
+    insert into profiles(id, display_name, email)
+    values(target_uid, split_part(clean_email, '@', 1), clean_email)
+    on conflict (id) do nothing;
+
+    insert into workspace_members(workspace_id, user_id, role)
+    values(p_workspace_id, target_uid, p_role::public.member_role)
+    on conflict (workspace_id, user_id) do update
+      set role = excluded.role;
+
+    if p_channel_ids is not null then
+      foreach cid in array p_channel_ids loop
+        if exists(select 1 from channels where id = cid and workspace_id = p_workspace_id) then
+          insert into channel_members(channel_id, user_id) values(cid, target_uid) on conflict do nothing;
+        end if;
+      end loop;
+    end if;
+
+    return jsonb_build_object('status', 'added', 'user_id', target_uid);
+  end if;
+
+  insert into workspace_invites(workspace_id, invited_email, invited_role, allowed_channel_ids, created_by)
+  values(p_workspace_id, clean_email, p_role::public.member_role, p_channel_ids, auth.uid())
+  returning code into inv_code;
+
+  return jsonb_build_object('status', 'invited', 'code', inv_code);
+end $$;
+
+revoke all on function public.add_or_invite_member(uuid, text, text, uuid[]) from public, anon;
+grant execute on function public.add_or_invite_member(uuid, text, text, uuid[]) to authenticated;
