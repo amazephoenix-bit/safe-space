@@ -75,6 +75,7 @@ export default function App() {
   const [error, setError] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [authMode, setAuthMode] = useState<'signin' | 'signup'>('signin');
   const [draft, setDraft] = useState('');
   const [searchQuery, setSearchQuery] = useState('');
   const [modal, setModal] = useState('');
@@ -284,12 +285,27 @@ export default function App() {
     load();
   }, [workspace?.id, isAdmin, tab]);
 
-  const signIn = async (e: React.FormEvent) => {
+  const handleAuth = async (e: React.FormEvent) => {
     e.preventDefault();
+    const cleanEmail = email.trim();
+    if (!cleanEmail || password.length < 6) {
+      setError('Enter a valid email address and a password of at least 6 characters.');
+      return;
+    }
     setError('');
     setBusy(true);
-    const { error } = await supabase.auth.signInWithPassword({ email, password });
-    if (error) setError(error.message);
+    if (authMode === 'signin') {
+      const { error } = await supabase.auth.signInWithPassword({ email: cleanEmail, password });
+      if (error) setError(error.message);
+    } else {
+      const { data, error } = await supabase.auth.signUp({
+        email: cleanEmail,
+        password,
+        options: { data: { display_name: cleanEmail.split('@')[0] } },
+      });
+      if (error) setError(error.message);
+      else if (!data.session) setError('Check your email to confirm your account.');
+    }
     setBusy(false);
   };
 
@@ -572,9 +588,13 @@ export default function App() {
         </div>
         <div className="auth-card">
           <div className="eyebrow">YOUR TEAM, SAFER</div>
-          <h1>Welcome back</h1>
-          <p>Sign in to your workspace to continue.</p>
-          <form onSubmit={signIn}>
+          <h1>{authMode === 'signin' ? 'Welcome back' : 'Create your account'}</h1>
+          <p>
+            {authMode === 'signin'
+              ? 'Sign in to your workspace to continue.'
+              : 'Enter your email and a password (at least 6 characters).'}
+          </p>
+          <form onSubmit={handleAuth}>
             <label>
               Email address
               <input
@@ -598,26 +618,21 @@ export default function App() {
             </label>
             {error && <div className="error">{error}</div>}
             <button className="primary full" disabled={busy}>
-              {busy ? <LoaderCircle className="spin" size={17} /> : null}Sign in
+              {busy ? <LoaderCircle className="spin" size={17} /> : null}
+              {authMode === 'signin' ? 'Sign in' : 'Create account'}
             </button>
           </form>
           <div className="auth-bottom">
-            New to SafeSpace?{' '}
+            {authMode === 'signin' ? 'New to SafeSpace? ' : 'Already have an account? '}
             <button
+              type="button"
               className="text-btn"
-              onClick={async () => {
+              onClick={() => {
                 setError('');
-                setBusy(true);
-                const { error } = await supabase.auth.signUp({
-                  email,
-                  password,
-                  options: { data: { display_name: email.split('@')[0] } },
-                });
-                setError(error ? error.message : 'Check your email to confirm your account.');
-                setBusy(false);
+                setAuthMode(authMode === 'signin' ? 'signup' : 'signin');
               }}
             >
-              Create an account
+              {authMode === 'signin' ? 'Create an account' : 'Sign in'}
             </button>
           </div>
           <div className="auth-trust">
